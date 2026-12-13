@@ -206,7 +206,9 @@ def sdpa_for_eager_attention(
     return scaled_dot_product_attention_in_blocks(
         query=query,
         k_and_v=DefaultKeysAndValues(key, value),
-        scale_factor=scale_factor,
+        # Scores are computed in float32, a float64 `scale_factor` would
+        # promote them and break `matmul(..., out=tmp_array)`
+        scale_factor=scale_factor.to(dtype=torch.float32),
         return_attn_weights=False,
         input_pos=input_pos,
         token_positions=token_positions,
