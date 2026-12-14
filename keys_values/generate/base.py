@@ -26,6 +26,7 @@ from keys_values.generate.single_token import (
     SingleTokenLongContextInference,
     DefaultSingleTokenInference,
 )
+from keys_values.generate.speculative_decoding import _StopSequenceMatcher
 from keys_values.long_context import LongContextInferenceModel
 from keys_values.kvcache.factory import deallocate_kv_cache_buffers_of_model
 from keys_values.model import GPT
@@ -174,7 +175,7 @@ def generate_fn(
 
     # Generation loop: One token per iteration
     tokens = []
-    stop_progress = [0] * len(stop_tokens)
+    matchers = [_StopSequenceMatcher(seq) for seq in stop_tokens]
     yielded_idx = 0
     token = None
     for current_idx in range(max_returned_tokens - prompt_size):
@@ -193,24 +194,19 @@ def generate_fn(
         tokens.append(token)
         int_token = token.item()
 
-        # Check for stop sequences
-        # For each stop sequence, we keep a running total of how many are matched in stop_progress.
-        # If the current token matches the next token in the stop sequence, we increment the
-        # running total and hold off on yielding the token.
-        for i, seq in enumerate(stop_tokens):
-            if int_token == seq[stop_progress[i]]:
-                stop_progress[i] += 1
-                if stop_progress[i] == len(seq):
-                    if include_eos:
-                        yield from tokens[yielded_idx:]
-                    return
-            else:
-                stop_progress[i] = 0
+        # Check for stop sequences, and hold off on yielding tokens which may
+        # be the start of one.
+        completed = [len(m.seq) for m in matchers if m.append(int_token)]
+        if completed:
+            # Tokens before the stop sequence may still be held back
+            end = len(tokens) - (0 if include_eos else max(completed))
+            yield from tokens[yielded_idx:end]
+            return
 
         # Yield tokens that are not part of a stop sequence in progress.
         # If there are no stop sequences, then that's all of them.
         if stop_tokens:
-            safe_idx = len(tokens) - max(stop_progress)
+            safe_idx = len(tokens) - max(m.num_matched for m in matchers)
         else:
             safe_idx = current_idx + 1  # include the token just generated
 
@@ -390,10 +386,9 @@ def _batched_generate_impl(
         logits_final_position.shape,
     )
 
-    # If `stop_progresses[b][si] > 0`, the past `k = stop_progresses[b][si]`
-    # batch dim `b` tokens are equal to the first `k` entries of
-    # `stop_tokens[si]`
-    stop_progresses = [[0] * len(stop_tokens) for _ in range(batch_size)]
+    matchers = [
+        [_StopSequenceMatcher(seq) for seq in stop_tokens] for _ in range(batch_size)
+    ]
     has_stopped = [False] * batch_size
     stopped_mask = torch.tensor(
         has_stopped,
@@ -431,20 +426,8 @@ def _batched_generate_impl(
         for batch_idx, int_token in enumerate(int_tokens):
             if has_stopped[batch_idx]:
                 continue
-            for seq_idx, (seq, seq_pos) in enumerate(
-                zip(stop_tokens, stop_progresses[batch_idx])
-            ):
-                assert seq_pos < len(seq)  # Sanity check
-                if int_token == seq[seq_pos]:
-                    seq_pos += 1
-                    if seq_pos >= len(seq):
-                        # Full stop sequence matched
-                        stop_dims.append(batch_idx)
-                        break
-                else:
-                    # Reset
-                    seq_pos = int(seq_pos > 0 and int_token == seq[0])
-                stop_progresses[batch_idx][seq_idx] = seq_pos
+            if any([m.append(int_token) for m in matchers[batch_idx]]):
+                stop_dims.append(batch_idx)
 
         token_out = torch.where(stopped_mask, ignore_ind_vec, tokens.flatten()).view(
             -1, 1

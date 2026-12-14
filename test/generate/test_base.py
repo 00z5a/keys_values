@@ -26,6 +26,7 @@ from keys_values.config import Config
 import keys_values.generate.base as generate
 from keys_values.model import GPT
 from keys_values.generate.base import batched_sample
+from keys_values.generate.test_utils import _gpt, _inference_model, _prompt
 
 skip_in_ci_on_macos = pytest.mark.skipif(
     sys.platform == "darwin" and os.getenv("GITHUB_ACTIONS") == "true",
@@ -150,3 +151,39 @@ def test_generate_different_results_with_different_top_p():
     )
 
     assert not torch.equal(output1, output2)
+
+
+@pytest.mark.parametrize(
+    "batched, stop_tokens, include_eos, expected",
+    [
+        (False, ([5, 5, 7],), True, [5, 5, 5, 7]),
+        (True, ([5, 5, 7],), True, [5, 5, 5, 7]),
+        # Two tokens are still held back for [5, 5, 7] when [9] completes
+        (False, ([5, 5, 7], [9]), False, [5, 5, 5]),
+    ],
+)
+def test_stop_sequence_after_partial_match(batched, stop_tokens, include_eos, expected):
+    model = _inference_model(_gpt(0, 16), 16)
+    prompt = _prompt(0, 4, 16)
+    script = iter([5, 5, 5, 7 if len(stop_tokens) == 1 else 9, 1, 1])
+
+    def scripted(*args, **kwargs):
+        return torch.tensor([[next(script)]])
+
+    with mock.patch.multiple(
+        generate, sample=scripted, next_token=scripted, batched_sample=scripted
+    ):
+        if batched:
+            output = generate.batched_generate_fn(
+                model, prompt[None], 6, sample_args={}, stop_tokens=stop_tokens
+            )
+        else:
+            output = generate.generate_fn(
+                model,
+                prompt,
+                10,
+                include_prompt=False,
+                include_eos=include_eos,
+                stop_tokens=stop_tokens,
+            )
+        assert [token.item() for token in output] == expected
